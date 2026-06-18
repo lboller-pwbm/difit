@@ -34,6 +34,7 @@ import {
   type Comment,
   type CommentThread,
   type DiffCommentThread,
+  type DiffFile,
   type DiffResponse,
   type DiffSelection,
   type GeneratedStatusResponse,
@@ -62,6 +63,7 @@ interface ServerOptions {
 
 const GENERATED_STATUS_CACHE_TTL_MS = 60_000;
 const MAX_DIFF_CACHE_ENTRIES = 8;
+const MAX_FILE_DIFF_CACHE_ENTRIES = 64;
 
 function createDiffCacheKey(selection: DiffSelection, ignoreWhitespace: boolean) {
   return `${getDiffSelectionKey(selection)}\u0000${ignoreWhitespace ? '1' : '0'}`;
@@ -89,6 +91,21 @@ function setCachedDiffResponse(cache: Map<string, DiffResponse>, key: string, va
   cache.set(key, value);
 
   while (cache.size > MAX_DIFF_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (typeof oldestKey !== 'string') {
+      break;
+    }
+    cache.delete(oldestKey);
+  }
+}
+
+function setLruCache<T>(cache: Map<string, T>, key: string, value: T, maxEntries: number) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+
+  while (cache.size > maxEntries) {
     const oldestKey = cache.keys().next().value;
     if (typeof oldestKey !== 'string') {
       break;
@@ -139,6 +156,7 @@ export async function startServer(
     { value: GeneratedStatusResponse; expiresAt: number }
   >();
   const diffDataCache = new Map<string, DiffResponse>();
+  const fileDiffCache = new Map<string, DiffFile>();
   const initialIgnoreWhitespace = options.ignoreWhitespace || false;
   const parseBaseMode = (value: unknown): BaseMode | undefined => {
     if (value === 'merge-base') {
@@ -172,11 +190,7 @@ export async function startServer(
     // Parse stdin diff directly
     initialDiffData = parser.parseStdinDiff(options.stdinDiff);
   } else {
-    initialDiffData = await parser.parseDiff(
-      initialSelection,
-      initialIgnoreWhitespace,
-      options.contextLines,
-    );
+    initialDiffData = await parser.parseManifest(initialSelection, initialIgnoreWhitespace);
     setCachedDiffResponse(
       diffDataCache,
       createDiffCacheKey(initialSelection, initialIgnoreWhitespace),
@@ -187,6 +201,7 @@ export async function startServer(
   // Function to invalidate cache when file changes are detected
   const invalidateCache = () => {
     diffDataCache.clear();
+    fileDiffCache.clear();
     generatedStatusCache.clear();
     parser.clearResolvedCommitCache();
   };
@@ -314,12 +329,9 @@ export async function startServer(
       if (cached) {
         responseDiffData = cached;
       } else {
-        responseDiffData = await parser.parseDiff(
-          requestedSelection,
-          ignoreWhitespace,
-          options.contextLines,
-        );
+        responseDiffData = await parser.parseManifest(requestedSelection, ignoreWhitespace);
         setCachedDiffResponse(diffDataCache, cacheKey, responseDiffData);
+        fileDiffCache.clear();
         generatedStatusCache.clear();
       }
     }
@@ -356,6 +368,83 @@ export async function startServer(
       commentImports: shouldIncludeCommentImports ? initialCommentImports : undefined,
       commentImportId: shouldIncludeCommentImports ? commentImportId : undefined,
     });
+  });
+
+  // Lazy per-file diff endpoint: returns the full hunks for ONE file so the
+  // client can load large diffs one file at a time without holding every file's
+  // content in memory at once.
+  app.get('/api/diff/file', async (req, res) => {
+    try {
+      const filepathResult = parseRepositoryRelativePath(req.query.path);
+      if (!filepathResult.ok) {
+        res.status(400).json({ error: filepathResult.error });
+        return;
+      }
+      const filepath = filepathResult.path;
+
+      let oldPath: string | undefined;
+      if (typeof req.query.oldPath === 'string' && req.query.oldPath.length > 0) {
+        const oldPathResult = parseRepositoryRelativePath(req.query.oldPath);
+        if (!oldPathResult.ok) {
+          res.status(400).json({ error: oldPathResult.error });
+          return;
+        }
+        oldPath = oldPathResult.path;
+      }
+
+      // stdin diffs are fully parsed in-memory; serve the matching slice.
+      if (options.stdinDiff) {
+        const file = initialDiffData.files.find((f) => f.path === filepath);
+        if (!file) {
+          res.status(404).json({ error: 'File not found' });
+          return;
+        }
+        res.json({ file });
+        return;
+      }
+
+      const ignoreWhitespace = req.query.ignoreWhitespace === 'true';
+      const hasBase = typeof req.query.base === 'string';
+      const hasTarget = typeof req.query.target === 'string';
+      const hasBaseMode = typeof req.query.baseMode === 'string';
+      const selection = createDiffSelection(
+        hasBase ? (req.query.base as string) : currentSelection.baseCommitish,
+        hasTarget ? (req.query.target as string) : currentSelection.targetCommitish,
+        hasBaseMode
+          ? parseBaseMode(req.query.baseMode)
+          : hasBase || hasTarget
+            ? undefined
+            : currentSelection.baseMode,
+      );
+
+      const cacheKey = `${createDiffCacheKey(selection, ignoreWhitespace)} ${filepath}`;
+      const cached = fileDiffCache.get(cacheKey);
+      if (cached) {
+        // Refresh LRU recency.
+        fileDiffCache.delete(cacheKey);
+        fileDiffCache.set(cacheKey, cached);
+        res.json({ file: cached });
+        return;
+      }
+
+      const file = await parser.parseFile(
+        selection,
+        filepath,
+        oldPath,
+        ignoreWhitespace,
+        options.contextLines,
+      );
+      if (!file) {
+        res.status(404).json({ error: 'File not found in diff' });
+        return;
+      }
+
+      setLruCache(fileDiffCache, cacheKey, file, MAX_FILE_DIFF_CACHE_ENTRIES);
+      res.json({ file });
+    } catch (error) {
+      console.error('Error fetching file diff:', error);
+      res.status(500).json({ error: 'Failed to get file diff' });
+    }
   });
 
   app.get(/^\/api\/generated-status\/(.*)$/, async (req, res) => {

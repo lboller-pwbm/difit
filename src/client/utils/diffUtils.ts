@@ -4,7 +4,7 @@ export { getLanguageFromPath } from './languageDetection';
 /**
  * Generate SHA-256 hash of diff content
  */
-export async function generateDiffHash(diffContent: string): Promise<string> {
+async function generateDiffHash(diffContent: string): Promise<string> {
   try {
     const encoder = new TextEncoder();
     const data = encoder.encode(diffContent);
@@ -32,9 +32,24 @@ function simpleHash(str: string): string {
 }
 
 /**
+ * Stable per-file content hash for viewed-state tracking.
+ *
+ * Prefers the server-provided `contentHash` (carried in the lazy-loading
+ * manifest, derived from git blob OIDs) so viewed-state works without the
+ * file's chunks being loaded. Falls back to hashing the chunk content for
+ * stdin diffs or any file missing a server hash.
+ */
+export async function getFileViewedHash(file: DiffFile): Promise<string> {
+  if (file.contentHash) {
+    return file.contentHash;
+  }
+  return generateDiffHash(getDiffContentForHashing(file));
+}
+
+/**
  * Generate diff content string for hashing
  */
-export function getDiffContentForHashing(file: DiffFile): string {
+function getDiffContentForHashing(file: DiffFile): string {
   // Create a stable string representation of the diff
   const chunks = file.chunks
     .map((chunk) => {

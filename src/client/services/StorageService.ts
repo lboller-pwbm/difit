@@ -14,7 +14,10 @@ const STORAGE_KEY_PREFIX = 'difit-storage-v1';
 const VIEWED_INDEX_PREFIX = 'difit-viewed-index-v1';
 const DEFAULT_REPO_ID = '__default__';
 const MAX_VIEWED_INDEX_ENTRIES = 5000;
-export const VIEWED_HASH_VERSION = 1;
+// v2: viewed-state hashes derive from the server-provided per-file contentHash
+// (git blob OIDs) instead of hashing chunk text, so they work with lazy-loaded
+// diffs. Old v1 entries are ignored by the hashVersion filter (one-time reset).
+export const VIEWED_HASH_VERSION = 2;
 
 function compositeKey(filePath: string, diffContentHash: string): string {
   return `${filePath} ${diffContentHash}`;

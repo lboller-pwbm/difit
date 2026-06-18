@@ -187,7 +187,20 @@ const mockDiffResponse: DiffResponse = {
       status: 'modified',
       additions: 5,
       deletions: 2,
-      chunks: [],
+      // Non-empty chunks => the file counts as content-loaded, so the lazy
+      // per-file fetch (/api/diff/file) is skipped and DiffViewer renders.
+      chunks: [
+        {
+          header: '@@ -1,2 +1,5 @@',
+          oldStart: 1,
+          oldLines: 2,
+          newStart: 1,
+          newLines: 5,
+          lines: [{ type: 'add', content: 'hello', newLineNumber: 1 }],
+        },
+      ],
+      contentHash: 'aaaa:bbbb',
+      sizeClass: 'normal',
     },
   ],
   ignoreWhitespace: false,

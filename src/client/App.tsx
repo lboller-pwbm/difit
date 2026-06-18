@@ -3,6 +3,8 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 
 import {
   type DiffCommentThread,
+  type DiffFile,
+  type DiffFileResponse,
   type DiffResponse,
   type DiffSelection,
   type DiffViewMode,
@@ -124,6 +126,14 @@ const getInitialFileTreeOpen = () => {
 function App() {
   const [diffData, setDiffData] = useState<DiffResponse | null>(null);
   const [diffDataVersion, setDiffDataVersion] = useState(0);
+  // Paths whose full hunks have been lazily fetched from /api/diff/file. The
+  // manifest from /api/diff carries every file with empty `chunks`; content is
+  // loaded one file at a time so large diffs never sit fully in memory.
+  const [loadedFilePaths, setLoadedFilePaths] = useState<Set<string>>(new Set());
+  const loadedFilePathsRef = useRef<Set<string>>(new Set());
+  const pendingContentRef = useRef<Map<string, Promise<void>>>(new Map());
+  const diffDataRef = useRef<DiffResponse | null>(null);
+  diffDataRef.current = diffData;
   const [diffMode, setDiffMode] = useState<DiffViewMode>(getInitialDiffViewMode);
   const [ignoreWhitespace, setIgnoreWhitespace] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -155,6 +165,84 @@ function App() {
   selectedRevisionRef.current = selectedRevision;
   const diffRequestIdRef = useRef(0);
   const activeDiffAbortControllerRef = useRef<AbortController | null>(null);
+
+  // Reset the lazy-content tracking whenever a fresh manifest is loaded.
+  // Files that already carry chunks (stdin diffs) count as loaded immediately.
+  const resetLoadedFiles = useCallback((data: DiffResponse | null) => {
+    const seeded = new Set<string>(
+      (data?.files ?? []).filter((f) => f.chunks.length > 0).map((f) => f.path),
+    );
+    loadedFilePathsRef.current = seeded;
+    setLoadedFilePaths(seeded);
+    pendingContentRef.current.clear();
+  }, []);
+
+  const markFileLoaded = useCallback((path: string) => {
+    if (loadedFilePathsRef.current.has(path)) return;
+    const next = new Set(loadedFilePathsRef.current);
+    next.add(path);
+    loadedFilePathsRef.current = next;
+    setLoadedFilePaths(next);
+  }, []);
+
+  // Fetch the full hunks for a single file on demand and patch them into the
+  // manifest. `force` overrides the auto-skip of huge/generated files (used for
+  // comment-bearing files and explicit "Load full file" clicks).
+  const ensureFileContent = useCallback(
+    (file: DiffFile | undefined, opts?: { force?: boolean }): void => {
+      if (!file) return;
+      const path = file.path;
+      if (loadedFilePathsRef.current.has(path)) return;
+      if (file.chunks.length > 0) {
+        markFileLoaded(path);
+        return;
+      }
+      if (pendingContentRef.current.has(path)) return;
+      if (!opts?.force && file.sizeClass === 'huge') return;
+
+      const dd = diffDataRef.current;
+      const params = new URLSearchParams();
+      params.set('path', path);
+      if (file.oldPath) params.set('oldPath', file.oldPath);
+      if (dd?.requestedBaseCommitish) params.set('base', dd.requestedBaseCommitish);
+      if (dd?.requestedTargetCommitish) params.set('target', dd.requestedTargetCommitish);
+      if (dd?.requestedBaseMode === 'merge-base') params.set('baseMode', 'merge-base');
+      params.set('ignoreWhitespace', String(dd?.ignoreWhitespace ?? false));
+
+      // Identity of the manifest this fetch belongs to; a revision switch
+      // invalidates in-flight per-file fetches.
+      const revisionId = `${dd?.requestedBaseCommitish ?? ''}:${dd?.requestedTargetCommitish ?? ''}:${dd?.requestedBaseMode ?? ''}`;
+
+      const promise = fetch(`/api/diff/file?${params}`)
+        .then((res) => (res.ok ? (res.json() as Promise<DiffFileResponse>) : null))
+        .then((payload) => {
+          if (!payload?.file) return;
+          setDiffData((prev) => {
+            if (!prev) return prev;
+            const prevId = `${prev.requestedBaseCommitish ?? ''}:${prev.requestedTargetCommitish ?? ''}:${prev.requestedBaseMode ?? ''}`;
+            if (prevId !== revisionId) return prev;
+            let changed = false;
+            const files = prev.files.map((f) => {
+              if (f.path !== path) return f;
+              changed = true;
+              // Keep manifest metadata (contentHash/sizeClass/counts); take hunks.
+              return { ...f, chunks: payload.file.chunks };
+            });
+            return changed ? { ...prev, files } : prev;
+          });
+          markFileLoaded(path);
+        })
+        .catch(() => {
+          // Leave the file unloaded; a later render/scroll retries the fetch.
+        })
+        .finally(() => {
+          pendingContentRef.current.delete(path);
+        });
+
+      pendingContentRef.current.set(path, promise);
+    },
+    [markFileLoaded],
+  );
   const resolvedSelection = useMemo<DiffSelection | null>(() => {
     if (!diffData?.baseCommitish || !diffData?.targetCommitish) {
       return null;
@@ -577,6 +665,33 @@ function App() {
     });
   }, [cursor, diffData, ensureFilesRenderedUpTo, renderedFilePaths, setCursorPosition]);
 
+  // Lazily fetch hunks for every file that has been mounted by the lazy-render
+  // observer (skips huge/generated files, which load only on explicit request).
+  useEffect(() => {
+    if (!diffData) return;
+    renderedFilePaths.forEach((path) => {
+      ensureFileContent(filesByPath.get(path));
+    });
+  }, [renderedFilePaths, diffData, filesByPath, ensureFileContent]);
+
+  // Eagerly load files that carry comment threads so "outdated" badges resolve
+  // and jump-to-comment can locate the line even before the file scrolls in.
+  useEffect(() => {
+    if (!diffData || threadsByFile.size === 0) return;
+    threadsByFile.forEach((_threads, path) => {
+      ensureFileContent(filesByPath.get(path), { force: true });
+    });
+  }, [threadsByFile, diffData, filesByPath, ensureFileContent]);
+
+  // Keep a small runway of content loaded around the cursor so keyboard
+  // navigation can step into neighbouring files without blank rows.
+  useEffect(() => {
+    if (!diffData || !cursor) return;
+    for (let delta = -1; delta <= 3; delta++) {
+      ensureFileContent(diffData.files[cursor.fileIndex + delta]);
+    }
+  }, [cursor, diffData, ensureFileContent]);
+
   const handleLineClick = useCallback(
     (fileIndex: number, chunkIndex: number, lineIndex: number, side: 'left' | 'right') => {
       setCursorPosition({
@@ -652,6 +767,7 @@ function App() {
         }
         setDiffData(data);
         setDiffDataVersion((prev) => prev + 1);
+        resetLoadedFiles(data);
 
         // Update resolved revision state from server response
         setResolvedBaseRevision(
@@ -687,7 +803,7 @@ function App() {
         }
       }
     },
-    [ignoreWhitespace],
+    [ignoreWhitespace, resetLoadedFiles],
   );
   fetchDiffDataRef.current = fetchDiffData;
 
@@ -1339,16 +1455,53 @@ function App() {
                 getMergedChunksForVersion(mergedChunksState, diffDataVersion, file.path) ??
                 EMPTY_MERGED_CHUNKS;
               const isRendered = renderedFilePaths.has(file.path);
+              const isLoaded = loadedFilePaths.has(file.path) || file.chunks.length > 0;
+              const isHugeUnloaded = isRendered && !isLoaded && file.sizeClass === 'huge';
+              const isLoadingContent = isRendered && !isLoaded && !isHugeUnloaded;
               return (
                 <div
                   key={file.path}
                   id={getFileElementId(file.path)}
                   data-file-path={file.path}
                   data-rendered={isRendered ? 'true' : 'false'}
+                  data-loaded={isLoaded ? 'true' : 'false'}
                   ref={(node) => registerLazyFileContainer(file.path, node)}
                   className="mb-6"
                 >
-                  {isRendered ? (
+                  {isHugeUnloaded ? (
+                    <div className="bg-github-bg-secondary border border-github-border rounded-md px-4 py-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs uppercase tracking-wide text-github-text-muted">
+                            {file.isGenerated ? 'Large generated file' : 'Large file'} — not loaded
+                          </div>
+                          <div className="text-sm font-mono text-github-text-primary truncate">
+                            {file.path}
+                          </div>
+                          <div className="text-xs text-github-text-muted mt-0.5">
+                            <span className="text-github-success">+{file.additions}</span>{' '}
+                            <span className="text-github-danger">−{file.deletions}</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => ensureFileContent(file, { force: true })}
+                          className="px-3 py-1.5 text-xs rounded border border-github-border text-github-text-secondary hover:text-github-text-primary hover:bg-github-bg-tertiary whitespace-nowrap"
+                        >
+                          Load full file
+                        </button>
+                      </div>
+                    </div>
+                  ) : isLoadingContent ? (
+                    <div className="bg-github-bg-secondary border border-github-border rounded-md px-4 py-3">
+                      <div className="text-xs uppercase tracking-wide text-github-text-muted">
+                        Loading diff…
+                      </div>
+                      <div className="text-sm font-mono text-github-text-primary truncate">
+                        {file.path}
+                      </div>
+                    </div>
+                  ) : isRendered ? (
                     <DiffViewer
                       file={file}
                       threads={fileThreads}

@@ -32,7 +32,7 @@ const mockRemoveViewedHashes = vi.fn(
 const mockClearViewedHashIndex = vi.fn((_repositoryId?: string) => {});
 
 vi.mock('../services/StorageService', () => ({
-  VIEWED_HASH_VERSION: 1,
+  VIEWED_HASH_VERSION: 2,
   storageService: {
     getViewedFiles: () => mockGetViewedFiles(),
     saveViewedFiles: (...args: unknown[]) => mockSaveViewedFiles(...args),
@@ -51,6 +51,10 @@ vi.mock('../services/StorageService', () => ({
 vi.mock('../utils/diffUtils', () => ({
   generateDiffHash: vi.fn(async (content: string) => `hash-${content.slice(0, 10)}`),
   getDiffContentForHashing: vi.fn((file: DiffFile) => `${file.path}-${file.status}`),
+  // Mirror the real helper: prefer the server contentHash, else hash chunk text.
+  getFileViewedHash: vi.fn(async (file: DiffFile) =>
+    file.contentHash ? file.contentHash : `hash-${`${file.path}-${file.status}`.slice(0, 10)}`,
+  ),
 }));
 
 // Helper to create a mock DiffFile
@@ -398,13 +402,13 @@ describe('useViewedFiles', () => {
           {
             filePath: 'src/unchanged.ts',
             diffContentHash: hashFor('src/unchanged.ts', 'modified'),
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
           {
             filePath: 'src/changed.ts',
             diffContentHash: 'stale-hash',
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
         ],
@@ -430,14 +434,14 @@ describe('useViewedFiles', () => {
           {
             filePath: 'src/foo.ts',
             diffContentHash: 'some-other-hash',
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
           // The matching entry for the current diff.
           {
             filePath: 'src/foo.ts',
             diffContentHash: hashFor('src/foo.ts', 'modified'),
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-02T00:00:00Z',
           },
         ],
@@ -461,7 +465,7 @@ describe('useViewedFiles', () => {
           {
             filePath: 'src/foo.ts',
             diffContentHash: 'hash-from-different-comparison',
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
         ],
@@ -525,7 +529,7 @@ describe('useViewedFiles', () => {
       expect(entriesArg).toHaveLength(1);
       const first = entriesArg[0]!;
       expect(first.filePath).toBe('src/foo.ts');
-      expect(first.hashVersion).toBe(1);
+      expect(first.hashVersion).toBe(2);
     });
 
     it('removes from the index when un-toggling a file', async () => {
@@ -569,14 +573,14 @@ describe('useViewedFiles', () => {
           {
             filePath: 'src/changed.ts',
             diffContentHash: 'old-hash',
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
           // Prior view of src/unchanged.ts matches the current hash, so it gets hydrated, not flagged.
           {
             filePath: 'src/unchanged.ts',
             diffContentHash: hashFor('src/unchanged.ts', 'modified'),
-            hashVersion: 1,
+            hashVersion: 2,
             viewedAt: '2026-01-01T00:00:00Z',
           },
         ],

@@ -9,7 +9,7 @@ import {
 import { getDiffSelectionKey } from '../../utils/diffSelection';
 import { storageService, VIEWED_HASH_VERSION } from '../services/StorageService';
 import { matchesAutoViewedPatterns } from '../utils/autoViewedPatterns';
-import { generateDiffHash, getDiffContentForHashing } from '../utils/diffUtils';
+import { getFileViewedHash } from '../utils/diffUtils';
 
 interface UseViewedFilesReturn {
   viewedFiles: Set<string>; // Set of file paths
@@ -82,7 +82,7 @@ export function useViewedFiles(
         await Promise.all(
           initialFiles.map(async (file) => {
             try {
-              const hash = await generateDiffHash(getDiffContentForHashing(file));
+              const hash = await getFileViewedHash(file);
               hashByPath.set(file.path, hash);
             } catch (err) {
               console.error('Failed to generate hash for file:', file.path, err);
@@ -231,8 +231,7 @@ export function useViewedFiles(
       const cached = fileHashes.get(diffFile.path);
       if (cached) return cached;
 
-      const content = getDiffContentForHashing(diffFile);
-      const hash = await generateDiffHash(content);
+      const hash = await getFileViewedHash(diffFile);
 
       setFileHashes((prev) => new Map(prev).set(diffFile.path, hash));
       return hash;

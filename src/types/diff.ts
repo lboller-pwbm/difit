@@ -1,11 +1,34 @@
+export type FileSizeClass = 'normal' | 'large' | 'huge';
+
 export interface DiffFile {
   path: string;
   oldPath?: string;
   status: 'modified' | 'added' | 'deleted' | 'renamed';
   additions: number;
   deletions: number;
+  /**
+   * The actual diff hunks. In the lazy-loading "manifest" returned by
+   * `/api/diff` this is left empty (`[]`); the real chunks are fetched
+   * on demand per file from `/api/diff/file`. Use `isBinary` / a
+   * client-side loaded-set to disambiguate "empty because binary" from
+   * "empty because not yet loaded".
+   */
   chunks: DiffChunk[];
   isGenerated?: boolean;
+  /**
+   * Stable, chunk-free content identity (git blob OIDs, or a hash of the
+   * worktree bytes for working-tree targets). Carried in the manifest so
+   * viewed-state can be computed without loading chunk content.
+   */
+  contentHash?: string;
+  isBinary?: boolean;
+  /** Manifest-only size hint used to gate auto-loading and auto-collapse. */
+  sizeClass?: FileSizeClass;
+}
+
+/** Response shape for the per-file lazy-load endpoint. */
+export interface DiffFileResponse {
+  file: DiffFile;
 }
 
 export interface DiffChunk {
@@ -153,7 +176,7 @@ export interface ViewedFileRecord {
 export interface ViewedHashIndexEntry {
   filePath: string;
   diffContentHash: string;
-  hashVersion: 1;
+  hashVersion: number;
   viewedAt: string; // ISO 8601 format
 }
 

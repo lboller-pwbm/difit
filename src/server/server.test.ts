@@ -59,6 +59,48 @@ vi.mock('./git-diff.js', () => {
       stats: { additions: 10, deletions: 5 },
       isEmpty: false,
     });
+    // The server serves a manifest (chunks-free) from /api/diff and fetches
+    // hunks per file from /api/diff/file.
+    parseManifest = vi.fn().mockResolvedValue({
+      targetCommit: 'abc123',
+      baseCommit: 'def456',
+      baseCommitish: 'def4567',
+      targetCommitish: 'abc1234',
+      requestedBaseCommitish: 'HEAD^',
+      requestedTargetCommitish: 'HEAD',
+      requestedBaseMode: undefined,
+      targetMessage: 'Test commit',
+      baseMessage: 'Previous commit',
+      files: [
+        {
+          path: 'test.js',
+          status: 'modified',
+          additions: 10,
+          deletions: 5,
+          chunks: [],
+          contentHash: 'aaaa:bbbb',
+          sizeClass: 'normal',
+        },
+      ],
+      stats: { additions: 10, deletions: 5 },
+      isEmpty: false,
+    });
+    parseFile = vi.fn().mockResolvedValue({
+      path: 'test.js',
+      status: 'modified',
+      additions: 10,
+      deletions: 5,
+      chunks: [
+        {
+          header: '@@ -1,1 +1,1 @@',
+          oldStart: 1,
+          oldLines: 1,
+          newStart: 1,
+          newLines: 1,
+          lines: [{ type: 'add', content: 'hello', newLineNumber: 1 }],
+        },
+      ],
+    });
     parseStdinDiff = vi.fn().mockReturnValue({
       targetCommit: 'stdin-target',
       baseCommit: 'stdin-base',
@@ -417,10 +459,9 @@ describe('Server Integration Tests', () => {
       servers.push(result.server);
 
       const parser = parserInstances.at(-1);
-      expect(parser?.parseDiff).toHaveBeenCalledWith(
+      expect(parser?.parseManifest).toHaveBeenCalledWith(
         { targetCommitish: 'HEAD', baseCommitish: 'HEAD^' },
         false,
-        4,
       );
     });
   });
@@ -461,6 +502,43 @@ describe('Server Integration Tests', () => {
       expect(data).toHaveProperty('ignoreWhitespace', true);
     });
 
+    it('GET /api/diff returns a manifest with empty chunks', async () => {
+      const response = await fetch(`http://localhost:${port}/api/diff`);
+      const data = (await response.json()) as any;
+
+      expect(response.ok).toBe(true);
+      expect(data.files[0].chunks).toEqual([]);
+      expect(data.files[0]).toHaveProperty('contentHash');
+      expect(data.files[0]).toHaveProperty('sizeClass');
+    });
+
+    it('GET /api/diff/file returns hunks for a single file', async () => {
+      const response = await fetch(
+        `http://localhost:${port}/api/diff/file?path=test.js&base=HEAD%5E&target=HEAD`,
+      );
+      const data = (await response.json()) as any;
+
+      expect(response.ok).toBe(true);
+      expect(data.file.path).toBe('test.js');
+      expect(data.file.chunks.length).toBeGreaterThan(0);
+
+      const parser = parserInstances.at(-1);
+      expect(parser?.parseFile).toHaveBeenCalledWith(
+        { targetCommitish: 'HEAD', baseCommitish: 'HEAD^' },
+        'test.js',
+        undefined,
+        false,
+        undefined,
+      );
+    });
+
+    it('GET /api/diff/file rejects paths outside the repository', async () => {
+      const response = await fetch(
+        `http://localhost:${port}/api/diff/file?path=${encodeURIComponent('../escape.js')}`,
+      );
+      expect(response.status).toBe(400);
+    });
+
     it('GET /api/diff preserves context lines when recalculating revisions', async () => {
       const result = await startServer({
         selection: { targetCommitish: 'HEAD', baseCommitish: 'HEAD^' },
@@ -470,24 +548,23 @@ describe('Server Integration Tests', () => {
       servers.push(result.server);
 
       const parser = parserInstances.at(-1);
-      parser?.parseDiff.mockClear();
+      parser?.parseManifest.mockClear();
 
       const response = await fetch(
         `http://localhost:${result.port}/api/diff?base=main&target=feature&ignoreWhitespace=true`,
       );
 
       expect(response.ok).toBe(true);
-      expect(parser?.parseDiff).toHaveBeenCalledWith(
+      expect(parser?.parseManifest).toHaveBeenCalledWith(
         { targetCommitish: 'feature', baseCommitish: 'main' },
         true,
-        2,
       );
     });
 
     it('GET /api/diff passes baseMode through to the parser', async () => {
       const parser = parserInstances.at(-1);
-      parser?.parseDiff.mockClear();
-      parser?.parseDiff.mockResolvedValueOnce({
+      parser?.parseManifest.mockClear();
+      parser?.parseManifest.mockResolvedValueOnce({
         targetCommit: 'abc123',
         baseCommit: 'def456',
         baseCommitish: 'fedcba9',
@@ -505,14 +582,13 @@ describe('Server Integration Tests', () => {
       const data = (await response.json()) as any;
 
       expect(response.ok).toBe(true);
-      expect(parser?.parseDiff).toHaveBeenCalledWith(
+      expect(parser?.parseManifest).toHaveBeenCalledWith(
         {
           targetCommitish: '.',
           baseCommitish: 'origin/main',
           baseMode: 'merge-base',
         },
         false,
-        undefined,
       );
       expect(data.requestedBaseMode).toBe('merge-base');
       expect(data.baseCommitish).toBe('fedcba9');
@@ -527,7 +603,7 @@ describe('Server Integration Tests', () => {
       servers.push(result.server);
 
       const parser = parserInstances.at(-1);
-      parser?.parseDiff.mockClear();
+      parser?.parseManifest.mockClear();
 
       const firstResponse = await fetch(
         `http://localhost:${result.port}/api/diff?base=main&target=feature`,
@@ -544,12 +620,11 @@ describe('Server Integration Tests', () => {
       );
       expect(thirdResponse.ok).toBe(true);
 
-      expect(parser?.parseDiff).toHaveBeenCalledTimes(1);
-      expect(parser?.parseDiff).toHaveBeenNthCalledWith(
+      expect(parser?.parseManifest).toHaveBeenCalledTimes(1);
+      expect(parser?.parseManifest).toHaveBeenNthCalledWith(
         1,
         { targetCommitish: 'feature', baseCommitish: 'main' },
         false,
-        undefined,
       );
     });
 
@@ -561,7 +636,7 @@ describe('Server Integration Tests', () => {
       servers.push(result.server);
 
       const parser = parserInstances.at(-1);
-      parser?.parseDiff.mockClear();
+      parser?.parseManifest.mockClear();
 
       const revisionPairs = [
         ['base-a', 'target-a'],
@@ -587,11 +662,10 @@ describe('Server Integration Tests', () => {
       );
       expect(revisitedResponse.ok).toBe(true);
 
-      expect(parser?.parseDiff).toHaveBeenCalledTimes(10);
-      expect(parser?.parseDiff).toHaveBeenLastCalledWith(
+      expect(parser?.parseManifest).toHaveBeenCalledTimes(10);
+      expect(parser?.parseManifest).toHaveBeenLastCalledWith(
         { targetCommitish: 'target-a', baseCommitish: 'base-a' },
         false,
-        undefined,
       );
     });
 
@@ -996,7 +1070,7 @@ describe('Server Integration Tests', () => {
       servers.push(importServer.server);
 
       const parser = parserInstances.at(-1);
-      parser?.parseDiff.mockImplementation(async (selection: any) => ({
+      parser?.parseManifest.mockImplementation(async (selection: any) => ({
         targetCommit: 'abc123',
         baseCommit: 'def456',
         baseCommitish: selection.baseCommitish === 'HEAD^' ? 'def4567' : selection.baseCommitish,
