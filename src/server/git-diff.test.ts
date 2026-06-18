@@ -1444,4 +1444,68 @@ index abc123..def456 100644
       });
     });
   });
+
+  describe('parseManifest', () => {
+    it('passes the whitespace flag to BOTH --numstat and --raw so whitespace-only files are filtered consistently', async () => {
+      const gitDiff = (parser as any).git.diff;
+      const gitRevparse = (parser as any).git.revparse;
+      const gitRaw = (parser as any).git.raw;
+
+      gitRevparse
+        .mockResolvedValueOnce('1234567890abcdef1234567890abcdef12345678')
+        .mockResolvedValueOnce('abcdef1234567890abcdef1234567890abcdef12');
+      gitDiff.mockResolvedValue('');
+      gitRaw.mockResolvedValue('');
+
+      await parser.parseManifest(
+        { targetCommitish: 'HEAD', baseCommitish: 'HEAD~1' },
+        true, // ignoreWhitespace
+      );
+
+      // Both git.diff invocations (numstat + raw) must carry -w; otherwise --raw
+      // lists whitespace-only files that -w numstat/parseFile omit, producing
+      // phantom manifest entries that 404 when opened.
+      const diffCalls: string[][] = gitDiff.mock.calls.map((call: any[]) => call[0] as string[]);
+      const numstatCall = diffCalls.find((args: string[]) => args.includes('--numstat'));
+      const rawCall = diffCalls.find((args: string[]) => args.includes('--raw'));
+      expect(numstatCall).toBeDefined();
+      expect(rawCall).toBeDefined();
+      expect(numstatCall).toContain('-w');
+      expect(rawCall).toContain('-w');
+    });
+
+    it('surfaces a copied file (raw status C) as an addition, not a spurious rename', async () => {
+      const gitDiff = (parser as any).git.diff;
+      const gitRevparse = (parser as any).git.revparse;
+      const gitRaw = (parser as any).git.raw;
+
+      gitRevparse
+        .mockResolvedValueOnce('1234567890abcdef1234567890abcdef12345678')
+        .mockResolvedValueOnce('abcdef1234567890abcdef1234567890abcdef12');
+      gitRaw.mockResolvedValue('');
+      gitDiff.mockImplementation((args: string[]) => {
+        if (args.includes('--numstat')) {
+          // numstat -z: "<add>\t<del>\t<newpath>\0"
+          return Promise.resolve('5\t0\tsrc/copy.ts\0');
+        }
+        if (args.includes('--raw')) {
+          // raw -z copy entry: meta\0<oldpath>\0<newpath>\0
+          return Promise.resolve(':100644 100644 aaaaaaa bbbbbbb C100\0src/orig.ts\0src/copy.ts\0');
+        }
+        return Promise.resolve('');
+      });
+
+      const response = await parser.parseManifest({
+        targetCommitish: 'HEAD',
+        baseCommitish: 'HEAD~1',
+      });
+
+      expect(response.files).toHaveLength(1);
+      const copied = response.files[0];
+      expect(copied.path).toBe('src/copy.ts');
+      expect(copied.status).toBe('added');
+      expect(copied.oldPath).toBeUndefined();
+      expect(copied.additions).toBe(5);
+    });
+  });
 });

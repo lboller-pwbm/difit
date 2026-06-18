@@ -123,6 +123,25 @@ const getInitialFileTreeOpen = () => {
   return true;
 };
 
+// Rough height (px) reserved for a file that is not currently mounted, so the
+// scroll height stays stable as files mount/unmount and jump-to-file lands near
+// the right place. Huge files render collapsed, so they reserve little.
+const APPROX_LINE_HEIGHT = 20;
+const FILE_CHROME_HEIGHT = 96;
+// Safety ceiling only; normal/large files estimate from their line count so the
+// reserved placeholder height closely matches the real rendered height. If the
+// estimate were much smaller than reality, many placeholders would fit inside
+// the render margin at once and the mounted window would balloon.
+const MAX_PLACEHOLDER_HEIGHT = 60000;
+function estimatePlaceholderHeight(file: DiffFile): number {
+  if (file.sizeClass === 'huge') {
+    // Huge files render collapsed behind a small "Load full file" card.
+    return FILE_CHROME_HEIGHT;
+  }
+  const lines = (file.additions ?? 0) + (file.deletions ?? 0);
+  return Math.min(MAX_PLACEHOLDER_HEIGHT, FILE_CHROME_HEIGHT + lines * APPROX_LINE_HEIGHT);
+}
+
 function App() {
   const [diffData, setDiffData] = useState<DiffResponse | null>(null);
   const [diffDataVersion, setDiffDataVersion] = useState(0);
@@ -132,6 +151,15 @@ function App() {
   const [loadedFilePaths, setLoadedFilePaths] = useState<Set<string>>(new Set());
   const loadedFilePathsRef = useRef<Set<string>>(new Set());
   const pendingContentRef = useRef<Map<string, Promise<void>>>(new Map());
+  // Paths whose on-demand content fetch failed; surfaced as a retry affordance
+  // so a transient /api/diff/file error doesn't strand a file on "Loading…".
+  const [failedContentPaths, setFailedContentPaths] = useState<Set<string>>(new Set());
+  const failedContentPathsRef = useRef<Set<string>>(new Set());
+  // Bumped on every manifest reset (revision switch OR same-revision watch
+  // reload). In-flight per-file fetches captured an older generation and are
+  // ignored when they resolve, so they can neither patch stale hunks nor mark a
+  // file "loaded" against a newer manifest.
+  const fileFetchGenerationRef = useRef(0);
   const diffDataRef = useRef<DiffResponse | null>(null);
   diffDataRef.current = diffData;
   const [diffMode, setDiffMode] = useState<DiffViewMode>(getInitialDiffViewMode);
@@ -174,7 +202,22 @@ function App() {
     );
     loadedFilePathsRef.current = seeded;
     setLoadedFilePaths(seeded);
-    pendingContentRef.current.clear();
+    // Replace the map (don't clear it in place) so any in-flight fetch's
+    // .finally mutates the now-dead map instead of a live newer entry.
+    pendingContentRef.current = new Map();
+    failedContentPathsRef.current = new Set();
+    setFailedContentPaths(failedContentPathsRef.current);
+    fileFetchGenerationRef.current += 1;
+  }, []);
+
+  const markFileFailed = useCallback((path: string, failed: boolean) => {
+    const has = failedContentPathsRef.current.has(path);
+    if (failed === has) return;
+    const next = new Set(failedContentPathsRef.current);
+    if (failed) next.add(path);
+    else next.delete(path);
+    failedContentPathsRef.current = next;
+    setFailedContentPaths(next);
   }, []);
 
   const markFileLoaded = useCallback((path: string) => {
@@ -209,39 +252,52 @@ function App() {
       if (dd?.requestedBaseMode === 'merge-base') params.set('baseMode', 'merge-base');
       params.set('ignoreWhitespace', String(dd?.ignoreWhitespace ?? false));
 
-      // Identity of the manifest this fetch belongs to; a revision switch
-      // invalidates in-flight per-file fetches.
-      const revisionId = `${dd?.requestedBaseCommitish ?? ''}:${dd?.requestedTargetCommitish ?? ''}:${dd?.requestedBaseMode ?? ''}`;
+      // The manifest generation this fetch belongs to. Any reset (revision
+      // switch or watch reload) bumps the generation; a fetch whose generation
+      // is stale on resolve must not patch hunks or mark the file loaded.
+      const generation = fileFetchGenerationRef.current;
+      const pendingMap = pendingContentRef.current;
 
       const promise = fetch(`/api/diff/file?${params}`)
         .then((res) => (res.ok ? (res.json() as Promise<DiffFileResponse>) : null))
         .then((payload) => {
-          if (!payload?.file) return;
+          if (fileFetchGenerationRef.current !== generation) return;
+          if (!payload?.file) {
+            markFileFailed(path, true);
+            return;
+          }
+          const chunks = payload.file.chunks;
           setDiffData((prev) => {
-            if (!prev) return prev;
-            const prevId = `${prev.requestedBaseCommitish ?? ''}:${prev.requestedTargetCommitish ?? ''}:${prev.requestedBaseMode ?? ''}`;
-            if (prevId !== revisionId) return prev;
+            if (!prev || fileFetchGenerationRef.current !== generation) return prev;
             let changed = false;
             const files = prev.files.map((f) => {
               if (f.path !== path) return f;
               changed = true;
               // Keep manifest metadata (contentHash/sizeClass/counts); take hunks.
-              return { ...f, chunks: payload.file.chunks };
+              return { ...f, chunks };
             });
             return changed ? { ...prev, files } : prev;
           });
+          markFileFailed(path, false);
           markFileLoaded(path);
         })
         .catch(() => {
-          // Leave the file unloaded; a later render/scroll retries the fetch.
+          if (fileFetchGenerationRef.current !== generation) return;
+          // Surface a retry affordance instead of stranding the file on "Loading…".
+          markFileFailed(path, true);
         })
         .finally(() => {
-          pendingContentRef.current.delete(path);
+          // Identity-guarded delete: never evict a newer fetch's entry that was
+          // registered after a reset replaced the map (defensive; the map is
+          // also swapped wholesale on reset).
+          if (pendingMap.get(path) === promise) {
+            pendingMap.delete(path);
+          }
         });
 
       pendingContentRef.current.set(path, promise);
     },
-    [markFileLoaded],
+    [markFileLoaded, markFileFailed],
   );
   const resolvedSelection = useMemo<DiffSelection | null>(() => {
     if (!diffData?.baseCommitish || !diffData?.targetCommitish) {
@@ -417,6 +473,7 @@ function App() {
     ensureFilesRenderedUpTo,
     registerLazyFileContainer,
     scrollFileIntoDiffContainer,
+    getRenderedHeight,
   } = useLazyDiffRendering({
     diffData,
     diffScrollContainerRef,
@@ -691,6 +748,60 @@ function App() {
       ensureFileContent(diffData.files[cursor.fileIndex + delta]);
     }
   }, [cursor, diffData, ensureFileContent]);
+
+  // Evict the hunks of files that have scrolled far out of the mounted window so
+  // a long scroll through a huge diff never accumulates every file's content in
+  // memory. Comment-bearing files and the cursor's file stay pinned; a margin
+  // around the rendered band stays loaded so small scrolls don't refetch.
+  useEffect(() => {
+    if (!diffData) return;
+    const files = diffData.files;
+    let lo = Infinity;
+    let hi = -Infinity;
+    const idxByPath = new Map<string, number>();
+    files.forEach((f, i) => {
+      idxByPath.set(f.path, i);
+      if (renderedFilePaths.has(f.path)) {
+        if (i < lo) lo = i;
+        if (i > hi) hi = i;
+      }
+    });
+    if (hi < 0) return;
+
+    const CONTENT_MARGIN = 12;
+    const keepLo = lo - CONTENT_MARGIN;
+    const keepHi = hi + CONTENT_MARGIN;
+    const cursorPath = cursor ? files[cursor.fileIndex]?.path : null;
+
+    const evictSet = new Set<string>();
+    loadedFilePathsRef.current.forEach((path) => {
+      if (renderedFilePaths.has(path)) return;
+      if (threadsByFile.has(path)) return; // keep comment files resolvable
+      if (path === cursorPath) return;
+      const idx = idxByPath.get(path);
+      if (idx !== undefined && idx >= keepLo && idx <= keepHi) return;
+      evictSet.add(path);
+    });
+    if (evictSet.size === 0) return;
+
+    const nextLoaded = new Set(loadedFilePathsRef.current);
+    evictSet.forEach((p) => nextLoaded.delete(p));
+    loadedFilePathsRef.current = nextLoaded;
+    setLoadedFilePaths(nextLoaded);
+
+    setDiffData((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      const next = prev.files.map((f) => {
+        if (evictSet.has(f.path) && f.chunks.length > 0) {
+          changed = true;
+          return { ...f, chunks: [] };
+        }
+        return f;
+      });
+      return changed ? { ...prev, files: next } : prev;
+    });
+  }, [renderedFilePaths, diffData, threadsByFile, cursor]);
 
   const handleLineClick = useCallback(
     (fileIndex: number, chunkIndex: number, lineIndex: number, side: 'left' | 'right') => {
@@ -1083,7 +1194,25 @@ function App() {
     const position = findCommentPosition(thread, diffData.files);
     if (position) {
       setCursorPosition(position);
+      return;
     }
+
+    // The target file's hunks may not be loaded yet (lazy manifest). Force-load
+    // it, then re-resolve the comment position once the patch lands so the jump
+    // isn't a silent no-op.
+    const file = filesByPath.get(thread.file);
+    if (!file) return;
+    ensureFileContent(file, { force: true });
+    const pending = pendingContentRef.current.get(thread.file);
+    if (!pending) return;
+    void pending.then(() => {
+      const dd = diffDataRef.current;
+      if (!dd) return;
+      const resolved = findCommentPosition(thread, dd.files);
+      if (resolved) {
+        setCursorPosition(resolved);
+      }
+    });
   };
 
   const handleOpenInEditor = useCallback(
@@ -1457,7 +1586,10 @@ function App() {
               const isRendered = renderedFilePaths.has(file.path);
               const isLoaded = loadedFilePaths.has(file.path) || file.chunks.length > 0;
               const isHugeUnloaded = isRendered && !isLoaded && file.sizeClass === 'huge';
-              const isLoadingContent = isRendered && !isLoaded && !isHugeUnloaded;
+              const isFailedContent =
+                isRendered && !isLoaded && !isHugeUnloaded && failedContentPaths.has(file.path);
+              const isLoadingContent =
+                isRendered && !isLoaded && !isHugeUnloaded && !isFailedContent;
               return (
                 <div
                   key={file.path}
@@ -1467,6 +1599,14 @@ function App() {
                   data-loaded={isLoaded ? 'true' : 'false'}
                   ref={(node) => registerLazyFileContainer(file.path, node)}
                   className="mb-6"
+                  style={
+                    isRendered
+                      ? undefined
+                      : {
+                          minHeight:
+                            getRenderedHeight(file.path) ?? estimatePlaceholderHeight(file),
+                        }
+                  }
                 >
                   {isHugeUnloaded ? (
                     <div className="bg-github-bg-secondary border border-github-border rounded-md px-4 py-3">
@@ -1489,6 +1629,29 @@ function App() {
                           className="px-3 py-1.5 text-xs rounded border border-github-border text-github-text-secondary hover:text-github-text-primary hover:bg-github-bg-tertiary whitespace-nowrap"
                         >
                           Load full file
+                        </button>
+                      </div>
+                    </div>
+                  ) : isFailedContent ? (
+                    <div className="bg-github-bg-secondary border border-github-border rounded-md px-4 py-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs uppercase tracking-wide text-github-danger">
+                            Failed to load diff
+                          </div>
+                          <div className="text-sm font-mono text-github-text-primary truncate">
+                            {file.path}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            markFileFailed(file.path, false);
+                            ensureFileContent(file, { force: true });
+                          }}
+                          className="px-3 py-1.5 text-xs rounded border border-github-border text-github-text-secondary hover:text-github-text-primary hover:bg-github-bg-tertiary whitespace-nowrap"
+                        >
+                          Retry
                         </button>
                       </div>
                     </div>

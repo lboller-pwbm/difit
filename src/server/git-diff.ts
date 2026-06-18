@@ -208,7 +208,10 @@ export class GitDiffParser {
 
       const [numstatRaw, rawRaw] = await Promise.all([
         this.git.diff([...ctx.selectionArgs, ...wsFlag, '--numstat', '-z', '--no-ext-diff']),
-        this.git.diff([...ctx.selectionArgs, '--raw', '-z', '--no-ext-diff']),
+        // Pass the whitespace flag here too: without it, --raw still lists
+        // whitespace-only files that the -w numstat (and parseFile) omit, so
+        // they would appear in the manifest but 404 when opened.
+        this.git.diff([...ctx.selectionArgs, ...wsFlag, '--raw', '-z', '--no-ext-diff']),
       ]);
 
       const stats = this.parseNumstatZ(numstatRaw);
@@ -373,9 +376,16 @@ export class GitDiffParser {
       const code = statusRaw[0];
 
       if (code === 'R' || code === 'C') {
+        // Both rename and copy use the "<oldpath>\0<newpath>" field layout, but
+        // a copy is not a rename — the source file still exists — so a copied
+        // file is surfaced as a plain addition with no spurious "renamed from".
         const oldPath = fields[i + 1] ?? '';
         const newPath = fields[i + 2] ?? '';
-        entries.push({ status: 'renamed', oldSha, newSha, oldPath, path: newPath });
+        if (code === 'C') {
+          entries.push({ status: 'added', oldSha, newSha, path: newPath });
+        } else {
+          entries.push({ status: 'renamed', oldSha, newSha, oldPath, path: newPath });
+        }
         i += 3;
       } else {
         const path = fields[i + 1] ?? '';
