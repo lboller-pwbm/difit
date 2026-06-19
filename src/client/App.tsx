@@ -1,4 +1,12 @@
-import { Columns, AlignLeft, Settings, PanelLeftClose, PanelLeft, Keyboard } from 'lucide-react';
+import {
+  Columns,
+  AlignLeft,
+  Settings,
+  PanelLeftClose,
+  PanelLeft,
+  Keyboard,
+  File as FileIcon,
+} from 'lucide-react';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 
 import {
@@ -58,9 +66,11 @@ import { buildFileLineIndex, isThreadOutdated } from './utils/outdatedComments';
 
 const EMPTY_COMMENT_THREADS: CommentThread[] = [];
 const EMPTY_MERGED_CHUNKS: MergedChunk[] = [];
+const EMPTY_RENDERED_PATHS: Set<string> = new Set<string>();
 const DIFF_VIEW_MODE_STORAGE_KEY = 'difit.diffViewMode';
 const SIDEBAR_WIDTH_STORAGE_KEY = 'difit.sidebarWidth';
 const SIDEBAR_OPEN_STORAGE_KEY = 'difit.sidebarOpen';
+const SINGLE_FILE_MODE_STORAGE_KEY = 'difit.singleFileMode';
 const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 600;
 const SIDEBAR_DEFAULT_WIDTH = 280;
@@ -123,6 +133,27 @@ const getInitialFileTreeOpen = () => {
   return true;
 };
 
+// Single-file mode renders ONE file at a time instead of the full scrolling
+// list of every changed file. Default on for touch/narrow viewports (where the
+// giant list is slow and scrolling through it drags every intermediate file
+// into view); remembered across sessions once toggled.
+const getInitialSingleFileMode = () => {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  const stored = window.localStorage.getItem(SINGLE_FILE_MODE_STORAGE_KEY);
+  if (stored === 'true') {
+    return true;
+  }
+  if (stored === 'false') {
+    return false;
+  }
+  // No stored preference yet: default on for coarse-pointer / narrow screens.
+  const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
+  const narrow = window.matchMedia?.('(max-width: 768px)')?.matches ?? false;
+  return coarse || narrow;
+};
+
 // Rough height (px) reserved for a file that is not currently mounted, so the
 // scroll height stays stable as files mount/unmount and jump-to-file lands near
 // the right place. Huge files render collapsed, so they reserve little.
@@ -170,6 +201,9 @@ function App() {
   const [sidebarWidth, setSidebarWidth] = useState(getInitialSidebarWidth);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFileTreeOpen, setIsFileTreeOpen] = useState(getInitialFileTreeOpen);
+  // Single-file view: render only `activeFileIndex` instead of the whole list.
+  const [singleFileMode, setSingleFileMode] = useState(getInitialSingleFileMode);
+  const [activeFileIndex, setActiveFileIndex] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [showSparkles, setShowSparkles] = useState(false);
   const [hasTriggeredSparkles, setHasTriggeredSparkles] = useState(false);
@@ -544,6 +578,31 @@ function App() {
     setIsFileTreeOpen(false);
   }, []);
 
+  // Clicking a file in the list: in single-file mode show just that file;
+  // otherwise scroll to it in the full list.
+  const handleSelectFile = useCallback(
+    (filePath: string) => {
+      if (singleFileMode) {
+        const index = diffDataRef.current?.files.findIndex((f) => f.path === filePath) ?? -1;
+        if (index >= 0) setActiveFileIndex(index);
+        return;
+      }
+      scrollFileIntoDiffContainer(filePath);
+    },
+    [singleFileMode, scrollFileIntoDiffContainer],
+  );
+
+  // Prev/next file navigation for single-file mode.
+  const goToFileDelta = useCallback((delta: number) => {
+    const count = diffDataRef.current?.files.length ?? 0;
+    if (count === 0) return;
+    setActiveFileIndex((prev) => Math.min(count - 1, Math.max(0, prev + delta)));
+  }, []);
+
+  const toggleSingleFileMode = useCallback(() => {
+    setSingleFileMode((prev) => !prev);
+  }, []);
+
   const handleDiffModeChange = useCallback((mode: DiffViewMode) => {
     setDiffMode(mode);
     try {
@@ -581,6 +640,15 @@ function App() {
     return map;
   }, [diffData]);
 
+  // The set of file paths whose merged chunks (and lazy content) we maintain. In
+  // single-file mode that's just the active file; otherwise it's the windowed
+  // set of mounted files.
+  const effectiveRenderedPaths = useMemo(() => {
+    if (!singleFileMode) return renderedFilePaths;
+    const path = diffData?.files[activeFileIndex]?.path;
+    return path ? new Set([path]) : EMPTY_RENDERED_PATHS;
+  }, [singleFileMode, renderedFilePaths, diffData, activeFileIndex]);
+
   // Recompute merged chunks for the current fetched diff only.
   useEffect(() => {
     if (!diffData) {
@@ -589,11 +657,11 @@ function App() {
     }
 
     setMergedChunksState(
-      buildMergedChunksState(diffDataVersion, renderedFilePaths, filesByPath, (file) =>
+      buildMergedChunksState(diffDataVersion, effectiveRenderedPaths, filesByPath, (file) =>
         getMergedChunksRef.current(file),
       ),
     );
-  }, [diffData, diffDataVersion, filesByPath, renderedFilePaths, lastUpdatedAt]);
+  }, [diffData, diffDataVersion, filesByPath, effectiveRenderedPaths, lastUpdatedAt]);
 
   // Create files with merged chunks for keyboard navigation
   const navigableFiles = useMemo(() => {
@@ -711,7 +779,7 @@ function App() {
   });
 
   useEffect(() => {
-    if (!diffData || !cursor) return;
+    if (singleFileMode || !diffData || !cursor) return;
 
     const filePath = diffData.files[cursor.fileIndex]?.path;
     if (!filePath || renderedFilePaths.has(filePath)) return;
@@ -720,16 +788,24 @@ function App() {
     requestAnimationFrame(() => {
       setCursorPosition(cursor);
     });
-  }, [cursor, diffData, ensureFilesRenderedUpTo, renderedFilePaths, setCursorPosition]);
+  }, [
+    singleFileMode,
+    cursor,
+    diffData,
+    ensureFilesRenderedUpTo,
+    renderedFilePaths,
+    setCursorPosition,
+  ]);
 
   // Lazily fetch hunks for every file that has been mounted by the lazy-render
   // observer (skips huge/generated files, which load only on explicit request).
+  // Single-file mode loads only the active file (handled separately).
   useEffect(() => {
-    if (!diffData) return;
+    if (singleFileMode || !diffData) return;
     renderedFilePaths.forEach((path) => {
       ensureFileContent(filesByPath.get(path));
     });
-  }, [renderedFilePaths, diffData, filesByPath, ensureFileContent]);
+  }, [singleFileMode, renderedFilePaths, diffData, filesByPath, ensureFileContent]);
 
   // Eagerly load files that carry comment threads so "outdated" badges resolve
   // and jump-to-comment can locate the line even before the file scrolls in.
@@ -743,18 +819,18 @@ function App() {
   // Keep a small runway of content loaded around the cursor so keyboard
   // navigation can step into neighbouring files without blank rows.
   useEffect(() => {
-    if (!diffData || !cursor) return;
+    if (singleFileMode || !diffData || !cursor) return;
     for (let delta = -1; delta <= 3; delta++) {
       ensureFileContent(diffData.files[cursor.fileIndex + delta]);
     }
-  }, [cursor, diffData, ensureFileContent]);
+  }, [singleFileMode, cursor, diffData, ensureFileContent]);
 
   // Evict the hunks of files that have scrolled far out of the mounted window so
   // a long scroll through a huge diff never accumulates every file's content in
   // memory. Comment-bearing files and the cursor's file stay pinned; a margin
   // around the rendered band stays loaded so small scrolls don't refetch.
   useEffect(() => {
-    if (!diffData) return;
+    if (singleFileMode || !diffData) return;
     const files = diffData.files;
     let lo = Infinity;
     let hi = -Infinity;
@@ -801,7 +877,7 @@ function App() {
       });
       return changed ? { ...prev, files: next } : prev;
     });
-  }, [renderedFilePaths, diffData, threadsByFile, cursor]);
+  }, [singleFileMode, renderedFilePaths, diffData, threadsByFile, cursor]);
 
   const handleLineClick = useCallback(
     (fileIndex: number, chunkIndex: number, lineIndex: number, side: 'left' | 'right') => {
@@ -949,6 +1025,38 @@ function App() {
       // Ignore localStorage errors (e.g. disabled storage).
     }
   }, [isFileTreeOpen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SINGLE_FILE_MODE_STORAGE_KEY, String(singleFileMode));
+    } catch {
+      // Ignore localStorage errors (e.g. disabled storage).
+    }
+  }, [singleFileMode]);
+
+  // Keep activeFileIndex in range when the diff (and its file count) changes.
+  const fileCount = diffData?.files.length ?? 0;
+  useEffect(() => {
+    setActiveFileIndex((prev) => {
+      if (fileCount === 0) return 0;
+      return Math.min(prev, fileCount - 1);
+    });
+  }, [fileCount]);
+
+  // In single-file mode, navigating the cursor (keyboard ]/[ or jump-to-comment)
+  // switches which file is shown.
+  useEffect(() => {
+    if (!singleFileMode || !cursor) return;
+    setActiveFileIndex((prev) => (cursor.fileIndex !== prev ? cursor.fileIndex : prev));
+  }, [singleFileMode, cursor]);
+
+  // The single visible file is always loaded on demand (even if huge: the user
+  // explicitly navigated to it), so there is never a list of intermediates to
+  // render or fetch.
+  useEffect(() => {
+    if (!singleFileMode || !diffData) return;
+    ensureFileContent(diffData.files[activeFileIndex], { force: true });
+  }, [singleFileMode, diffData, activeFileIndex, ensureFileContent]);
 
   // Fetch revision options on mount
   useEffect(() => {
@@ -1404,6 +1512,24 @@ function App() {
                 changeType={watchState.lastChangeType}
                 compact={isMobile}
               />
+              <button
+                type="button"
+                onClick={toggleSingleFileMode}
+                aria-pressed={singleFileMode}
+                className={`px-2.5 py-1.5 text-xs font-medium rounded border flex items-center gap-1.5 transition-colors ${
+                  singleFileMode
+                    ? 'bg-github-bg-primary border-github-border text-github-text-primary'
+                    : 'border-github-border text-github-text-secondary hover:text-github-text-primary'
+                }`}
+                title={
+                  singleFileMode
+                    ? 'Showing one file at a time — switch to the full list'
+                    : 'Show one file at a time (faster for large diffs)'
+                }
+              >
+                <FileIcon size={14} />
+                {singleFileMode ? 'Single file' : 'All files'}
+              </button>
             </div>
             <div
               className={`flex flex-wrap items-center text-sm text-github-text-secondary ${
@@ -1530,7 +1656,7 @@ function App() {
               <div className="flex-1 overflow-y-auto">
                 <FileList
                   files={diffData.files}
-                  onScrollToFile={scrollFileIntoDiffContainer}
+                  onScrollToFile={handleSelectFile}
                   onFileSelected={isMobile ? handleMobileFileSelected : undefined}
                   comments={normalizedThreads}
                   reviewedFiles={viewedFiles}
@@ -1578,14 +1704,54 @@ function App() {
             ref={diffScrollContainerRef}
             className={`flex-1 overflow-y-auto ${showMobileCommentsBar ? 'pb-16' : ''}`}
           >
-            {diffData.files.map((file, fileIndex) => {
+            {singleFileMode && diffData.files.length > 0 && (
+              <div className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-github-bg-secondary border-b border-github-border px-3 py-2">
+                <button
+                  type="button"
+                  onClick={() => goToFileDelta(-1)}
+                  disabled={activeFileIndex <= 0}
+                  className="px-2.5 py-1.5 text-xs rounded border border-github-border text-github-text-secondary enabled:hover:text-github-text-primary enabled:hover:bg-github-bg-tertiary disabled:opacity-40 whitespace-nowrap"
+                >
+                  ‹ Prev
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsFileTreeOpen(true)}
+                  className="min-w-0 flex-1 text-center"
+                  title="Browse files"
+                >
+                  <div className="text-[11px] uppercase tracking-wide text-github-text-muted">
+                    File {Math.min(activeFileIndex + 1, diffData.files.length)} of{' '}
+                    {diffData.files.length}
+                  </div>
+                  <div className="text-xs font-mono text-github-text-primary truncate">
+                    {diffData.files[activeFileIndex]?.path ?? ''}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => goToFileDelta(1)}
+                  disabled={activeFileIndex >= diffData.files.length - 1}
+                  className="px-2.5 py-1.5 text-xs rounded border border-github-border text-github-text-secondary enabled:hover:text-github-text-primary enabled:hover:bg-github-bg-tertiary disabled:opacity-40 whitespace-nowrap"
+                >
+                  Next ›
+                </button>
+              </div>
+            )}
+            {(singleFileMode
+              ? diffData.files[activeFileIndex]
+                ? [{ file: diffData.files[activeFileIndex], fileIndex: activeFileIndex }]
+                : []
+              : diffData.files.map((file, fileIndex) => ({ file, fileIndex }))
+            ).map(({ file, fileIndex }) => {
               const fileThreads = threadsByFile.get(file.path) ?? EMPTY_COMMENT_THREADS;
               const mergedChunks =
                 getMergedChunksForVersion(mergedChunksState, diffDataVersion, file.path) ??
                 EMPTY_MERGED_CHUNKS;
-              const isRendered = renderedFilePaths.has(file.path);
+              const isRendered = singleFileMode || renderedFilePaths.has(file.path);
               const isLoaded = loadedFilePaths.has(file.path) || file.chunks.length > 0;
-              const isHugeUnloaded = isRendered && !isLoaded && file.sizeClass === 'huge';
+              const isHugeUnloaded =
+                !singleFileMode && isRendered && !isLoaded && file.sizeClass === 'huge';
               const isFailedContent =
                 isRendered && !isLoaded && !isHugeUnloaded && failedContentPaths.has(file.path);
               const isLoadingContent =
